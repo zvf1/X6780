@@ -13,6 +13,7 @@ ok()    { echo -e "${GREEN}[✓]${NC} $*"; }
 # ---- Constants ----
 REPO_RAW="https://raw.githubusercontent.com/zvf1/X6780/main"
 DRIVERS_REPO="https://github.com/zvf1/tuxedo-drivers"
+UPSTREAM_RAW="https://raw.githubusercontent.com/tuxedocomputers/tuxedo-drivers/main"
 INSTALL_DIR="/opt/clevo-fancontrol"
 SCRIPT="$INSTALL_DIR/lzhwctrl.py"
 SUDOERS_FILE="/etc/sudoers.d/clevo-fancontrol"
@@ -78,6 +79,32 @@ else
     sudo git clone --depth=1 "$DRIVERS_REPO" "$DRIVERS_SRC"
 fi
 
+# ---- 3b. Patch for Linux 6.10+: replace legacy acpi_driver with platform_driver ----
+#
+# Linux 6.10 removed struct acpi_driver, ACPI_DRIVER_ALL_NOTIFY_EVENTS, and
+# module_acpi_driver(). The upstream tuxedocomputers/tuxedo-drivers repo has
+# already ported the three affected files to the new platform_driver +
+# acpi_match_table idiom. We pull those files here so the fork builds on
+# any kernel >= 6.10 without waiting for the fork to be rebased.
+#
+# The kernel version check lets us skip this on older kernels where the fork's
+# original files are correct (avoids pulling unnecessary files).
+KVER_MAJOR=$(uname -r | cut -d. -f1)
+KVER_MINOR=$(uname -r | cut -d. -f2)
+if [[ "$KVER_MAJOR" -gt 6 ]] || { [[ "$KVER_MAJOR" -eq 6 ]] && [[ "$KVER_MINOR" -ge 10 ]]; }; then
+    info "Kernel >= 6.10 detected -- applying platform_driver patches for tuxedo-drivers..."
+    sudo curl -fsSL "$UPSTREAM_RAW/src/clevo_acpi.c" \
+        -o "$DRIVERS_SRC/src/clevo_acpi.c"
+    sudo curl -fsSL "$UPSTREAM_RAW/src/tuxedo_tuxi/tuxi_acpi.c" \
+        -o "$DRIVERS_SRC/src/tuxedo_tuxi/tuxi_acpi.c"
+    sudo curl -fsSL "$UPSTREAM_RAW/src/gxtp7380/gxtp7380.c" \
+        -o "$DRIVERS_SRC/src/gxtp7380/gxtp7380.c"
+    ok "platform_driver patches applied."
+else
+    ok "Kernel < 6.10, no ACPI driver patches needed."
+fi
+
+# ---- 4. Preparing kernel headers ----
 info "Preparing kernel headers (generates autoconf.h -- needed on Arch)..."
 # Arch linux-headers does not ship a pre-generated autoconf.h, and `make prepare`
 # fails because the headers package omits arch-specific Kconfig files referenced
@@ -136,7 +163,7 @@ sudo make -C "/lib/modules/$(uname -r)/build" M="$DRIVERS_SRC" modules_install
 sudo depmod -a
 ok "tuxedo-drivers built and installed."
 
-# ---- 4. Modprobe tuxedo modules now ----
+# ---- 5. Modprobe tuxedo modules now ----
 # clevo_wmi is required to expose white:kbd_backlight on the X6780.
 # tuxedo_keyboard pulls in clevo_acpi and tuxedo_io automatically.
 for mod in tuxedo_keyboard clevo_wmi; do
@@ -153,7 +180,7 @@ else
     warn "Keyboard backlight device not yet visible -- a reboot may be needed."
 fi
 
-# ---- 5. Pacman hook: auto-rebuild on kernel upgrade ----
+# ---- 6. Pacman hook: auto-rebuild on kernel upgrade ----
 # This replaces what DKMS would do, using only official-repo tooling.
 info "Installing pacman hook for automatic kernel-upgrade rebuilds..."
 
@@ -164,6 +191,21 @@ sudo tee "$REBUILD_BIN" > /dev/null << 'EOF'
 set -e
 echo "[tuxedo-drivers] Rebuilding for kernel $(uname -r)..."
 KBUILD="/lib/modules/$(uname -r)/build"
+DRIVERS_SRC="/usr/src/tuxedo-drivers"
+UPSTREAM_RAW="https://raw.githubusercontent.com/tuxedocomputers/tuxedo-drivers/main"
+
+# Apply platform_driver patches on 6.10+ kernels
+KVER_MAJOR=$(uname -r | cut -d. -f1)
+KVER_MINOR=$(uname -r | cut -d. -f2)
+if [[ "$KVER_MAJOR" -gt 6 ]] || { [[ "$KVER_MAJOR" -eq 6 ]] && [[ "$KVER_MINOR" -ge 10 ]]; }; then
+    echo "[tuxedo-drivers] Kernel >= 6.10, applying platform_driver patches..."
+    curl -fsSL "$UPSTREAM_RAW/src/clevo_acpi.c" \
+        -o "$DRIVERS_SRC/src/clevo_acpi.c"
+    curl -fsSL "$UPSTREAM_RAW/src/tuxedo_tuxi/tuxi_acpi.c" \
+        -o "$DRIVERS_SRC/src/tuxedo_tuxi/tuxi_acpi.c"
+    curl -fsSL "$UPSTREAM_RAW/src/gxtp7380/gxtp7380.c" \
+        -o "$DRIVERS_SRC/src/gxtp7380/gxtp7380.c"
+fi
 
 if [[ ! -f "$KBUILD/include/generated/autoconf.h" ]] || [[ ! -s "$KBUILD/include/generated/autoconf.h" ]]; then
     echo "[tuxedo-drivers] Seeding autoconf.h from .config..."
@@ -213,7 +255,7 @@ EOF
 
 ok "Pacman hook installed -- tuxedo-drivers will rebuild automatically after kernel upgrades."
 
-# ---- 6. Disable TCC daemon ----
+# ---- 7. Disable TCC daemon ----
 info "Stopping and disabling tccd (TCC daemon) ..."
 if systemctl is-active --quiet tccd 2>/dev/null; then
     sudo systemctl disable --now tccd
@@ -225,7 +267,7 @@ else
     warn "tccd service not found -- nothing to disable (safe to ignore)."
 fi
 
-# ---- 6b. Disable ACPI active fan cooling ----
+# ---- 7b. Disable ACPI active fan cooling ----
 # The kernel ACPI thermal framework independently activates fan cooling devices
 # when CPU temps cross DSDT-defined trip points (typically ~45-55 C on the P65/P67).
 # This causes brief 100% fan bursts that fight with lzhwctrl.py, producing an
@@ -270,7 +312,7 @@ else
     warn "The kernel parameter will take effect after the next reboot regardless."
 fi
 
-# ---- 7. Deploy fan control script ----
+# ---- 8. Deploy fan control script ----
 info "Creating install directory $INSTALL_DIR ..."
 sudo mkdir -p "$INSTALL_DIR"
 
@@ -283,7 +325,7 @@ sudo curl -fsSL "$REPO_RAW/lzhwctrl.ico" -o "$INSTALL_DIR/lzhwctrl.ico"
 
 ok "Fan control script installed to $INSTALL_DIR"
 
-# ---- 7b. Install EC reset shutdown service ----
+# ---- 8b. Install EC reset shutdown service ----
 # Ensures the EC fan control is reset to auto on every reboot/shutdown,
 # even if the GUI process is already dead. Without this, warm reboots
 # inherit the EC software fan control state, causing the fan revving issue.
@@ -320,7 +362,7 @@ SVCEOF
     ok "EC reset shutdown service installed (inline) and enabled."
 fi
 
-# ---- 8. Sudoers rule ----
+# ---- 9. Sudoers rule ----
 info "Writing sudoers rule (scoped to $SCRIPT --ec-helper only) ..."
 SUDOERS_CONTENT="$REAL_USER ALL=(root) NOPASSWD: $SCRIPT --ec-helper *"
 SUDOERS_TMP="$(mktemp)"
@@ -335,7 +377,7 @@ else
 fi
 rm -f "$SUDOERS_TMP"
 
-# ---- 9. XDG autostart entry ----
+# ---- 10. XDG autostart entry ----
 info "Writing autostart entry ..."
 AUTOSTART_DIR="$REAL_HOME/.config/autostart"
 mkdir -p "$AUTOSTART_DIR"
@@ -351,7 +393,7 @@ X-GNOME-Autostart-enabled=true
 EOF
 ok "Autostart entry written to $AUTOSTART_DIR/clevo-fancontrol.desktop"
 
-# ---- 10. Verify install ----
+# ---- 11. Verify install ----
 HELPER_OUT=$(sudo -n "$SCRIPT" --ec-helper 2>&1 || true)
 if [[ -f "$SCRIPT" ]] && echo "$HELPER_OUT" | grep -q "ec-helper"; then
     ok "Privileged helper is reachable via sudo."
