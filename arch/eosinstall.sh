@@ -70,190 +70,190 @@ else
     ok "All pacman dependencies already installed."
 fi
 
-# ---- 3. Clone and build tuxedo-drivers ----
+# ---- 3. Clone tuxedo-drivers ----
 info "Cloning tuxedo-drivers from $DRIVERS_REPO ..."
 if [[ -d "$DRIVERS_SRC/.git" ]]; then
     warn "$DRIVERS_SRC already exists -- pulling latest..."
+    # Discard any locally ported sources (the rebuild script re-ports if still needed)
+    sudo git -C "$DRIVERS_SRC" checkout -- .
     sudo git -C "$DRIVERS_SRC" pull --ff-only
 else
     sudo git clone --depth=1 "$DRIVERS_REPO" "$DRIVERS_SRC"
 fi
 
-# ---- 3b. Patch for Linux 6.10+: replace legacy acpi_driver with platform_driver ----
+# ---- 4. Rebuild script + pacman hook, then build for the installed kernel(s) ----
 #
-# Linux 6.10 removed struct acpi_driver, ACPI_DRIVER_ALL_NOTIFY_EVENTS, and
-# module_acpi_driver(). The upstream tuxedocomputers/tuxedo-drivers repo has
-# already ported the three affected files to the new platform_driver +
-# acpi_match_table idiom. We pull those files here so the fork builds on
-# any kernel >= 6.10 without waiting for the fork to be rebased.
-#
-# The kernel version check lets us skip this on older kernels where the fork's
-# original files are correct (avoids pulling unnecessary files).
-KVER_MAJOR=$(uname -r | cut -d. -f1)
-KVER_MINOR=$(uname -r | cut -d. -f2)
-if [[ "$KVER_MAJOR" -gt 6 ]] || { [[ "$KVER_MAJOR" -eq 6 ]] && [[ "$KVER_MINOR" -ge 10 ]]; }; then
-    info "Kernel >= 6.10 detected -- applying platform_driver patches for tuxedo-drivers..."
-    sudo curl -fsSL "$UPSTREAM_RAW/src/clevo_acpi.c" \
-        -o "$DRIVERS_SRC/src/clevo_acpi.c"
-    sudo curl -fsSL "$UPSTREAM_RAW/src/tuxedo_tuxi/tuxi_acpi.c" \
-        -o "$DRIVERS_SRC/src/tuxedo_tuxi/tuxi_acpi.c"
-    sudo curl -fsSL "$UPSTREAM_RAW/src/gxtp7380/gxtp7380.c" \
-        -o "$DRIVERS_SRC/src/gxtp7380/gxtp7380.c"
-    ok "platform_driver patches applied."
-else
-    ok "Kernel < 6.10, no ACPI driver patches needed."
-fi
-
-# ---- 4. Preparing kernel headers ----
-info "Preparing kernel headers (generates autoconf.h -- needed on Arch)..."
-# Arch linux-headers does not ship a pre-generated autoconf.h, and `make prepare`
-# fails because the headers package omits arch-specific Kconfig files referenced
-# by crypto/Kconfig (arm, arm64, sparc, etc.). We work around this by:
-#   1. Stubbing all missing arch Kconfig files so syncconfig can parse the tree
-#   2. Seeding autoconf.h and auto.conf directly from the shipped .config
-KBUILD="/lib/modules/$(uname -r)/build"
-if [[ ! -f "$KBUILD/include/generated/autoconf.h" ]] || [[ ! -s "$KBUILD/include/generated/autoconf.h" ]]; then
-    info "Stubbing missing arch Kconfig files..."
-    for arch in arm arm64 loongarch mips powerpc riscv s390 sparc x86; do
-        sudo mkdir -p "$KBUILD/arch/$arch/crypto"
-        sudo touch "$KBUILD/arch/$arch/crypto/Kconfig"
-    done
-
-    info "Seeding autoconf.h and auto.conf from .config..."
-    sudo mkdir -p "$KBUILD/include/generated" "$KBUILD/include/config"
-
-    # Build autoconf.h from .config -- convert CONFIG_FOO=y/m → #define CONFIG_FOO 1
-    # and CONFIG_FOO=<val> → #define CONFIG_FOO <val>; skip CONFIG_CC_VERSION_TEXT
-    # (its embedded quotes break make's shell comparisons).
-    sudo bash -c '
-        KBUILD="'"$KBUILD"'"
-        grep "^CONFIG_" "$KBUILD/.config" | grep -v "^CONFIG_CC_VERSION_TEXT" | \
-        while IFS="=" read key val; do
-            if [ "$val" = "y" ] || [ "$val" = "m" ]; then
-                echo "#define $key 1"
-            elif [ -n "$val" ]; then
-                echo "#define $key $val"
-            fi
-        done > /tmp/autoconf.h
-        cp /tmp/autoconf.h "$KBUILD/include/generated/autoconf.h"
-    '
-
-    # auto.conf: full .config content minus CC_VERSION_TEXT (same reason)
-    sudo bash -c '
-        KBUILD="'"$KBUILD"'"
-        grep "^CONFIG_" "$KBUILD/.config" | grep -v "^CONFIG_CC_VERSION_TEXT" \
-            > "$KBUILD/include/config/auto.conf"
-    '
-    sudo touch "$KBUILD/include/config/auto.conf.cmd"
-    ok "autoconf.h seeded successfully."
-else
-    ok "autoconf.h already exists, skipping prepare."
-fi
-
-info "Building tuxedo-drivers (this takes a moment)..."
-# sudo resets PWD, which causes M=$(PWD) to expand to empty, triggering
-# a full kernel syncconfig that fails on x86 headers. sh -c fixes this.
-sudo sh -c "cd '$DRIVERS_SRC' && make -j$(nproc)"
-
-info "Installing kernel modules..."
-# Use the kernel build system's modules_install target directly, bypassing the
-# tuxedo-drivers `make install` which also runs `cp -r usr /` and crashes when
-# that directory doesn't exist in the repo.
-sudo make -C "/lib/modules/$(uname -r)/build" M="$DRIVERS_SRC" modules_install
-sudo depmod -a
-ok "tuxedo-drivers built and installed."
-
-# ---- 5. Modprobe tuxedo modules now ----
-# clevo_wmi is required to expose white:kbd_backlight on the X6780.
-# tuxedo_keyboard pulls in clevo_acpi and tuxedo_io automatically.
-for mod in tuxedo_keyboard clevo_wmi; do
-    if ! lsmod | grep -q "^$mod"; then
-        info "Loading $mod module..."
-        sudo modprobe "$mod" || warn "modprobe $mod failed -- may need a reboot."
-    fi
-done
-
-# Confirm the LED device exists
-if [[ -d /sys/class/leds/white:kbd_backlight ]]; then
-    ok "Keyboard backlight device is present (/sys/class/leds/white:kbd_backlight)"
-else
-    warn "Keyboard backlight device not yet visible -- a reboot may be needed."
-fi
-
-# ---- 6. Pacman hook: auto-rebuild on kernel upgrade ----
-# This replaces what DKMS would do, using only official-repo tooling.
-info "Installing pacman hook for automatic kernel-upgrade rebuilds..."
+# IMPORTANT design note: the rebuild script must NOT use `uname -r`.
+# During `pacman -Syu` the *running* kernel's /usr/lib/modules/<ver> directory is
+# already deleted (the new kernel replaced it), so building against `uname -r`
+# fails with "No such file: .../build/.config". Instead the script walks every
+# kernel directory under /usr/lib/modules that has headers installed and builds
+# for each of them. It therefore works both from the pacman hook (new kernel not
+# yet booted) and when run by hand after a reboot.
+info "Installing rebuild script and pacman hook..."
 
 sudo install -dm755 "$HOOK_DIR"
 
 sudo tee "$REBUILD_BIN" > /dev/null << 'EOF'
 #!/usr/bin/bash
-set -e
-echo "[tuxedo-drivers] Rebuilding for kernel $(uname -r)..."
-KBUILD="/lib/modules/$(uname -r)/build"
+# tuxedo-drivers-rebuild -- build + install tuxedo-drivers for every installed
+# kernel that has headers. Safe to run any time: sudo tuxedo-drivers-rebuild
+set -uo pipefail
+
 DRIVERS_SRC="/usr/src/tuxedo-drivers"
 UPSTREAM_RAW="https://raw.githubusercontent.com/tuxedocomputers/tuxedo-drivers/main"
+PATCH_FILES=(src/clevo_acpi.c src/tuxedo_tuxi/tuxi_acpi.c src/gxtp7380/gxtp7380.c)
 
-# Apply platform_driver patches on 6.10+ kernels
-KVER_MAJOR=$(uname -r | cut -d. -f1)
-KVER_MINOR=$(uname -r | cut -d. -f2)
-if [[ "$KVER_MAJOR" -gt 6 ]] || { [[ "$KVER_MAJOR" -eq 6 ]] && [[ "$KVER_MINOR" -ge 10 ]]; }; then
-    echo "[tuxedo-drivers] Kernel >= 6.10, applying platform_driver patches..."
-    curl -fsSL "$UPSTREAM_RAW/src/clevo_acpi.c" \
-        -o "$DRIVERS_SRC/src/clevo_acpi.c"
-    curl -fsSL "$UPSTREAM_RAW/src/tuxedo_tuxi/tuxi_acpi.c" \
-        -o "$DRIVERS_SRC/src/tuxedo_tuxi/tuxi_acpi.c"
-    curl -fsSL "$UPSTREAM_RAW/src/gxtp7380/gxtp7380.c" \
-        -o "$DRIVERS_SRC/src/gxtp7380/gxtp7380.c"
-fi
+log() { echo "[tuxedo-drivers] $*"; }
 
-if [[ ! -f "$KBUILD/include/generated/autoconf.h" ]] || [[ ! -s "$KBUILD/include/generated/autoconf.h" ]]; then
-    echo "[tuxedo-drivers] Seeding autoconf.h from .config..."
-    for arch in arm arm64 loongarch mips powerpc riscv s390 sparc x86; do
-        mkdir -p "$KBUILD/arch/$arch/crypto"
-        touch "$KBUILD/arch/$arch/crypto/Kconfig"
+[[ -d "$DRIVERS_SRC" ]] || { log "$DRIVERS_SRC missing -- nothing to do."; exit 0; }
+
+# Linux >= 6.10 removed struct acpi_driver; the sources must use platform_driver.
+# Only fetch upstream's ported files if the tree doesn't already have them.
+needs_port() {
+    local f
+    for f in "${PATCH_FILES[@]}"; do
+        grep -q "platform_driver" "$DRIVERS_SRC/$f" 2>/dev/null || return 0
     done
-    mkdir -p "$KBUILD/include/generated" "$KBUILD/include/config"
-    grep "^CONFIG_" "$KBUILD/.config" | grep -v "^CONFIG_CC_VERSION_TEXT" | \
-    while IFS="=" read key val; do
+    return 1
+}
+
+port_sources() {
+    local f tmp
+    for f in "${PATCH_FILES[@]}"; do
+        tmp=$(mktemp)
+        if curl -fsSL "$UPSTREAM_RAW/$f" -o "$tmp" && [[ -s "$tmp" ]]; then
+            install -m644 "$tmp" "$DRIVERS_SRC/$f"
+        else
+            log "WARNING: could not download $f from upstream."
+        fi
+        rm -f "$tmp"
+    done
+}
+
+seed_autoconf() {
+    local kb="$1" arch
+    [[ -s "$kb/include/generated/autoconf.h" ]] && return 0
+    log "Seeding autoconf.h from .config..."
+    for arch in arm arm64 loongarch mips powerpc riscv s390 sparc x86; do
+        mkdir -p "$kb/arch/$arch/crypto"
+        touch "$kb/arch/$arch/crypto/Kconfig"
+    done
+    mkdir -p "$kb/include/generated" "$kb/include/config"
+    grep "^CONFIG_" "$kb/.config" | grep -v "^CONFIG_CC_VERSION_TEXT" | \
+    while IFS="=" read -r key val; do
         if [ "$val" = "y" ] || [ "$val" = "m" ]; then
             echo "#define $key 1"
         elif [ -n "$val" ]; then
             echo "#define $key $val"
         fi
-    done > "$KBUILD/include/generated/autoconf.h"
-    grep "^CONFIG_" "$KBUILD/.config" | grep -v "^CONFIG_CC_VERSION_TEXT" \
-        > "$KBUILD/include/config/auto.conf"
-    touch "$KBUILD/include/config/auto.conf.cmd"
-fi
+    done > "$kb/include/generated/autoconf.h"
+    grep "^CONFIG_" "$kb/.config" | grep -v "^CONFIG_CC_VERSION_TEXT" \
+        > "$kb/include/config/auto.conf"
+    touch "$kb/include/config/auto.conf.cmd"
+}
 
-cd /usr/src/tuxedo-drivers && make clean
-make -j$(nproc)
-make -C "/lib/modules/$(uname -r)/build" M=/usr/src/tuxedo-drivers modules_install
-depmod -a
-echo "[tuxedo-drivers] Done."
+clean_tree() {
+    find "$DRIVERS_SRC" -type f \( -name '*.o' -o -name '*.ko' -o -name '*.mod' \
+        -o -name '*.mod.c' -o -name '.*.cmd' -o -name 'Module.symvers' \
+        -o -name 'modules.order' \) -delete 2>/dev/null || true
+}
+
+version_ge_6_10() {   # $1 = kernel release string
+    local major minor
+    major=${1%%.*}; minor=${1#*.}; minor=${minor%%.*}
+    [[ "$major" -gt 6 ]] || { [[ "$major" -eq 6 ]] && [[ "$minor" -ge 10 ]]; }
+}
+
+built=0; failed=0
+for moddir in /usr/lib/modules/*/; do
+    kver=$(basename "$moddir")
+    kb="$moddir/build"
+    if [[ ! -f "$kb/Makefile" || ! -f "$kb/.config" ]]; then
+        log "Skipping $kver (no kernel headers installed)."
+        continue
+    fi
+
+    log "Rebuilding for kernel $kver..."
+    if version_ge_6_10 "$kver" && needs_port; then
+        log "Sources still use the removed acpi_driver API -- porting from upstream..."
+        port_sources
+    fi
+
+    seed_autoconf "$kb"
+    clean_tree
+    if make -C "$kb" M="$DRIVERS_SRC" -j"$(nproc)" modules \
+       && make -C "$kb" M="$DRIVERS_SRC" modules_install \
+       && depmod -a "$kver"; then
+        log "OK: $kver"
+        built=$((built + 1))
+    else
+        log "FAILED: $kver"
+        failed=$((failed + 1))
+    fi
+done
+
+clean_tree
+log "Done. built=$built failed=$failed"
+[[ "$failed" -eq 0 ]]
 EOF
 sudo chmod 755 "$REBUILD_BIN"
 
+# Trigger on kernel AND header packages: the build tree only exists once the
+# headers are installed. PostTransaction runs after the whole transaction, so
+# kernel + headers upgraded together are both in place by then.
 sudo tee "$HOOK_FILE" > /dev/null << 'EOF'
 [Trigger]
 Operation = Install
 Operation = Upgrade
 Type = Package
 Target = linux
+Target = linux-headers
 Target = linux-lts
+Target = linux-lts-headers
 Target = linux-zen
+Target = linux-zen-headers
 Target = linux-hardened
+Target = linux-hardened-headers
 Target = linux-rt
+Target = linux-rt-headers
 Target = linux-rt-lts
+Target = linux-rt-lts-headers
 
 [Action]
-Description = Rebuilding tuxedo-drivers for updated kernel...
+Description = Rebuilding tuxedo-drivers for installed kernels...
 When = PostTransaction
 Exec = /usr/local/bin/tuxedo-drivers-rebuild
 EOF
 
 ok "Pacman hook installed -- tuxedo-drivers will rebuild automatically after kernel upgrades."
+
+info "Building tuxedo-drivers (this takes a moment)..."
+sudo "$REBUILD_BIN" || die "tuxedo-drivers build failed -- see output above."
+ok "tuxedo-drivers built and installed."
+
+# ---- 5. Modprobe tuxedo modules now ----
+# If the running kernel was just replaced by an update (modules dir gone), the
+# new modules can only load after a reboot.
+# clevo_wmi is required to expose white:kbd_backlight on the X6780.
+# tuxedo_keyboard pulls in clevo_acpi and tuxedo_io automatically.
+if [[ -d "/usr/lib/modules/$(uname -r)" ]]; then
+    for mod in tuxedo_keyboard clevo_wmi; do
+        if ! lsmod | grep -q "^$mod"; then
+            info "Loading $mod module..."
+            sudo modprobe "$mod" || warn "modprobe $mod failed -- may need a reboot."
+        fi
+    done
+
+    if [[ -d /sys/class/leds/white:kbd_backlight ]]; then
+        ok "Keyboard backlight device is present (/sys/class/leds/white:kbd_backlight)"
+    else
+        warn "Keyboard backlight device not yet visible -- a reboot may be needed."
+    fi
+else
+    warn "Running kernel $(uname -r) was replaced by a system update."
+    warn "Drivers are built for the new kernel -- reboot to start using them."
+fi
 
 # ---- 7. Disable TCC daemon ----
 info "Stopping and disabling tccd (TCC daemon) ..."
