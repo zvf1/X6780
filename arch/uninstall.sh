@@ -80,15 +80,21 @@ else
 fi
 
 info "Removing installed tuxedo kernel modules..."
-KVER="$(uname -r)"
-MODS_DIR="/lib/modules/$KVER/extra"
-if [[ -d "$MODS_DIR" ]]; then
-    sudo find "$MODS_DIR" -name "tuxedo_*.ko*" -o -name "clevo_*.ko*" | \
-        xargs -r sudo rm -f
-    sudo depmod -a
-    ok "Kernel modules removed and depmod updated."
+# Modules are installed by kbuild into <kernel>/updates/src/ for every kernel we built for.
+removed=0
+for kdir in /usr/lib/modules/*/; do
+    kver=$(basename "$kdir")
+    if [[ -d "$kdir/updates/src" ]]; then
+        sudo rm -rf "$kdir/updates/src"
+        sudo rmdir --ignore-fail-on-non-empty "$kdir/updates" 2>/dev/null || true
+        sudo depmod -a "$kver"
+        removed=$((removed + 1))
+    fi
+done
+if [[ $removed -gt 0 ]]; then
+    ok "Kernel modules removed for $removed kernel(s) and depmod updated."
 else
-    warn "No extra modules directory found (safe to ignore)."
+    warn "No installed tuxedo modules found (safe to ignore)."
 fi
 
 # ---- 7. Remove XDG autostart entry ----
